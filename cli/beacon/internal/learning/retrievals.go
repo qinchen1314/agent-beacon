@@ -140,8 +140,8 @@ func isMemoryToolName(name string) bool {
 // Where the result is the tools' JSON, only what it says it returned counts: the leading ids list,
 // else each summary's id (search_memory, get_memory_context), else the top-level id (get_memory).
 // A memory's body can name another memory ("replaces memory_..."), and that is not a retrieval of
-// the other one. A result with none of that structure, such as one cut short in the log before its
-// JSON closes, falls back to finding the ID in its text.
+// the other one. A cut result can still carry a complete leading ids list. Only results without an
+// authoritative list or other recognized structure fall back to finding the ID in their text.
 func resultNamesMemory(event asymptoteobserve.Event, want map[string]bool) bool {
 	if event.GenAI == nil || event.GenAI.Tool == nil || event.GenAI.Tool.Call == nil || event.GenAI.Tool.Call.Result == nil {
 		return false
@@ -198,6 +198,11 @@ func decodeJSONText(value interface{}) interface{} {
 // when there is no such object.
 func returnedMemoryIDs(result interface{}) (ids []string, structured bool) {
 	switch value := result.(type) {
+	case string:
+		if decoded := decodeJSONText(value); !isString(decoded) {
+			return returnedMemoryIDs(decoded)
+		}
+		return truncatedMemoryIDs(value)
 	case []interface{}:
 		for _, item := range value {
 			found, ok := returnedMemoryIDs(item)
@@ -211,9 +216,7 @@ func returnedMemoryIDs(result interface{}) (ids []string, structured bool) {
 		}
 		if value["type"] == "text" {
 			if text, ok := value["text"].(string); ok {
-				if decoded := decodeJSONText(text); !isString(decoded) {
-					return returnedMemoryIDs(decoded)
-				}
+				return returnedMemoryIDs(text)
 			}
 			return nil, false
 		}
@@ -237,6 +240,32 @@ func returnedMemoryIDs(result interface{}) (ids []string, structured bool) {
 		}
 	}
 	return nil, false
+}
+
+// truncatedMemoryIDs reads the complete leading ids array of a search/context result even
+// when the log cut the subsequent summaries. Decode only that prefix: scanning the remaining
+// body would count references to memories the tool did not return. Keep the legacy text fallback
+// when the array itself is missing or incomplete.
+func truncatedMemoryIDs(text string) ([]string, bool) {
+	if !strings.HasSuffix(text, "...[truncated]") {
+		return nil, false
+	}
+	decoder := json.NewDecoder(strings.NewReader(text))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return nil, false
+	}
+	if token, err := decoder.Token(); err != nil || token != "ids" {
+		return nil, false
+	}
+	var ids []string
+	if err := decoder.Decode(&ids); err != nil || ids == nil {
+		return nil, false
+	}
+	// The local tools put the list immediately before memories or context.
+	if token, err := decoder.Token(); err != nil || (token != "memories" && token != "context") {
+		return nil, false
+	}
+	return ids, true
 }
 
 func isString(value interface{}) bool {

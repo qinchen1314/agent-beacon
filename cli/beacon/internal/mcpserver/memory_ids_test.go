@@ -23,7 +23,15 @@ func TestMCPMemoryResultIDsSurviveTheLoggedResultCut(t *testing.T) {
 	}
 	store := learning.Open(learning.PathForRuntimeLog(logPath))
 	project := asymptoteobserve.LearningProjectV1{ID: "project-1"}
-	body := strings.Repeat("Rebuild the hooks binary before the CLI tests. ", 30)[:1200]
+	unreturned := "memory_00000000000000000000000000000006"
+	if err := store.PutMemory(asymptoteobserve.LearningMemoryV1{
+		ID: unreturned, CandidateID: "candidate-" + unreturned, Project: project,
+		Kind: asymptoteobserve.LearningMemoryKindGotcha, Title: "Referenced lesson", Body: "A separate lesson.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	body := "See also " + unreturned + ". " + strings.Repeat("Rebuild the hooks binary before the CLI tests. ", 30)
+	body = body[:1200]
 	for i := range 5 {
 		id := fmt.Sprintf("memory_%032x", i+1)
 		if err := store.PutMemory(asymptoteobserve.LearningMemoryV1{
@@ -35,8 +43,8 @@ func TestMCPMemoryResultIDsSurviveTheLoggedResultCut(t *testing.T) {
 	}
 	server := New(Options{LogPath: logPath})
 	for _, call := range []callToolParams{
-		{Name: "search_memory", Arguments: map[string]interface{}{"project_id": "project-1", "limit": float64(5)}},
-		{Name: "get_memory_context", Arguments: map[string]interface{}{"project_id": "project-1"}},
+		{Name: "search_memory", Arguments: map[string]interface{}{"project_id": "project-1", "kind": asymptoteobserve.LearningMemoryKindWorkflow, "limit": float64(5)}},
+		{Name: "get_memory_context", Arguments: map[string]interface{}{"project_id": "project-1", "kind": asymptoteobserve.LearningMemoryKindWorkflow}},
 	} {
 		t.Run(call.Name, func(t *testing.T) {
 			result, err := server.callTool(t.Context(), call)
@@ -80,10 +88,20 @@ func TestMCPMemoryResultIDsSurviveTheLoggedResultCut(t *testing.T) {
 				t.Fatalf("the recorded result was not cut (%d bytes); the test no longer exercises the cut", len(kept))
 			}
 			for _, id := range decoded.IDs {
+				if id == unreturned {
+					t.Fatal("referenced lesson must not be one of the returned memories")
+				}
 				retrieval, err := learning.CountMemoryRetrievals([]string{id}, func(fn func(asymptoteobserve.Event) error) error { return fn(recorded) })
 				if err != nil || retrieval.Sessions != 1 {
 					t.Errorf("%s: retrieval = %#v, %v; want one session", id, retrieval, err)
 				}
+			}
+			if !strings.Contains(string(kept), unreturned) {
+				t.Fatal("referenced ID must occur within the logged body prefix")
+			}
+			falseRead, err := learning.CountMemoryRetrievals([]string{unreturned}, func(fn func(asymptoteobserve.Event) error) error { return fn(recorded) })
+			if err != nil || falseRead.Sessions != 0 {
+				t.Errorf("unreturned memory reference: retrieval = %#v, %v; want zero sessions", falseRead, err)
 			}
 		})
 	}

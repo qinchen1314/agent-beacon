@@ -2,6 +2,7 @@ package learning
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/asymptote-labs/agent-beacon/pkg/asymptoteobserve"
@@ -161,5 +162,38 @@ func TestContainsRetrievedID(t *testing.T) {
 		if got := containsRetrievedID(tc.text, "memory_ab"); got != tc.want {
 			t.Errorf("containsRetrievedID(%q) = %v, want %v", tc.text, got, tc.want)
 		}
+	}
+}
+
+// A complete leading ids array remains authoritative when the sanitizer cuts the later body.
+// Older results without a complete array keep the existing best-effort text behavior.
+func TestCountMemoryRetrievalsTruncatedIDs(t *testing.T) {
+	const returned = "memory_aabbcc"
+	const mentioned = "memory_112233"
+	prefix := `{"ids":["` + returned + `"],"memories":[{"id":"` + returned + `","body":"See ` + mentioned + ` `
+	cut := asymptoteobserve.CleanString(prefix+strings.Repeat("x", 5000)+`"}]}`, asymptoteobserve.DefaultStringLimit, true)
+	for _, tc := range []struct {
+		name          string
+		result        interface{}
+		wantMentioned int
+	}{
+		{"bare result", cut, 0},
+		{"content block", []interface{}{map[string]interface{}{"type": "text", "text": cut}}, 0},
+		{"wrapped result", map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": cut}}}, 0},
+		{"legacy truncated text", `{"memories":[{"id":"` + returned + `","body":"See ` + mentioned + `...[truncated]`, 1},
+		{"incomplete ids", `{"ids":["` + returned + `","` + mentioned[:len(mentioned)-1] + `...[truncated]`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			event := retrievalEvent("event", "2026-12-10T00:00:00Z", "session", asymptoteobserve.ActionMCPToolInvoked, asymptoteobserve.CollectionMethodHook, "beacon", "search_memory", "", tc.result)
+			for _, check := range []struct {
+				id   string
+				want int
+			}{{returned, 1}, {mentioned, tc.wantMentioned}} {
+				got, err := CountMemoryRetrievals([]string{check.id}, streamOf(event))
+				if err != nil || got.Sessions != check.want {
+					t.Errorf("%s: got %#v, %v; want %d sessions", check.id, got, err, check.want)
+				}
+			}
+		})
 	}
 }
